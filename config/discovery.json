@@ -6,6 +6,10 @@
   "scheduler_interval_seconds": 0.02,
   "max_datagram_bytes": 2048,
   "event_log_size": 512,
+  "retirement": {
+    "directory": "/var/lib/discovery/retirement",
+    "memory_cap": 4
+  },
   "interfaces": [
     {
       "id": "net_a",

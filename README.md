@@ -31,12 +31,30 @@ independently, and exposes the result through a read-only HTTP API.
    records, frozen at the moment the old set stopped resolving, so a late
    re-announcement of the old PTR/A cannot extend the fallback window. The API
    exposes it as `hold_until`.
-5. **Takeover is final (no rollback).** As soon as the new endpoint has all
-   three records it replaces the old one, even if the old one would still have
-   been valid. The replaced identity is retired for the life of the process and
-   its SRV/A records are dropped, so a later expiry of the new records yields
-   `expired` / no endpoint and never the old address, even if the old device
-   keeps announcing. Only a restart clears the retirement list.
+5. **Takeover is final (no rollback), transactional and disk-backed.** As
+   soon as the new endpoint has all three records it replaces the old one,
+   even if the old one would still have been valid. A takeover is
+   transactional: the candidate must not already be retired, the replaced
+   identity must first be durably appended to that interface's retirement
+   list on local disk (flushed and `fsync`-ed), and only then does the served
+   state switch and the `endpoint-replaced` event get emitted. If the disk
+   write fails the takeover is **deferred**: the old endpoint keeps being
+   answered until its own scheduled expiry at the latest, the unflushed
+   identity is held as a pending write, and the scheduler retries the decision
+   on every tick — so disk recovery alone, with no new announcement, completes
+   the takeover. A retired identity is never served again on that interface
+   for the life of the process even if it re-announces all three records
+   (the API emits `retired-endpoint-blocked`); only a restart clears the list.
+6. **Bounded memory, full list on disk.** Frequent address changes would make
+   an in-memory retirement set grow without bound, so each interface keeps a
+   fixed number (`retirement.memory_cap`) of the most recently retired
+   identities resident and spills the complete list to one JSON-lines file per
+   interface under `retirement.directory`. Membership checks stay O(1) in the
+   steady state (disk is only consulted for spilled identities), while the
+   records API always returns the full list of the current run. The files are
+   runtime state, not durable storage: every process start truncates them, so
+   a restart begins with an empty list. In the container the directory is a
+   tmpfs mount, making that property explicit.
 
 ## State names
 
@@ -54,10 +72,22 @@ independently, and exposes the result through a read-only HTTP API.
 | `GET /healthz`                   | liveness                                             |
 | `GET /v1/interfaces`             | per-interface state, endpoint, remaining TTLs, traffic |
 | `GET /v1/interfaces/{id}`        | one interface                                        |
-| `GET /v1/interfaces/{id}/records`| raw PTR/SRV/A tables with TTLs and expiry times      |
+| `GET /v1/interfaces/{id}/records`| raw PTR/SRV/A tables with TTLs and expiry times, plus the full disk-backed retirement list |
 | `GET /v1/interfaces/{id}/events?limit=N` | lifecycle events for one interface          |
 | `GET /v1/endpoints`              | compact `{interface_id: endpoint or null}` map       |
 | `GET /v1/events?limit=N`         | global event log                                     |
+
+The retirement block in the records response carries `total` (every
+retirement of this run, read from disk), `in_memory` (how many of those are
+resident, never above `memory_cap`), per-row `in_memory`/`durable` flags, any
+`pending_disk_writes` held over a disk outage, and the store's health. If the
+backing file cannot be read at that moment the response degrades to the
+resident subset with `"complete": false` and a `read_error` explaining the
+gap. The lifecycle events relevant to takeover are `endpoint-replaced` /
+`endpoint-took-over` (emitted together once the durable write succeeds),
+`takeover-deferred` (a disk read/write failure is holding the decision), and
+`retired-endpoint-blocked` (a complete announcement matched an identity that
+is already retired on that interface).
 
 Everything is a `GET`; other methods return `405`. Unknown interfaces and paths
 return `404`, bad query values `400`. Example:
@@ -96,6 +126,31 @@ On a real inspection machine each entry would instead carry its own address,
 e.g. `192.0.2.10` / `198.51.100.10`, with the matching `/24` in
 `allowed_sources`.
 
+### Retirement store
+
+The optional top-level `retirement` block controls the disk-backed lists:
+
+```json
+"retirement": {
+  "directory": "/var/lib/discovery/retirement",
+  "memory_cap": 4
+}
+```
+
+* `directory` — one JSON-lines file per interface
+  (`retired-<interface-id>.jsonl`) is created and truncated there at startup.
+  Defaults to `data/retirement` next to the project for local runs; override
+  with the `DISCOVERY_RETENTION_DIR` environment variable or this key.
+* `memory_cap` — fixed number of the most recently retired identities kept
+  resident per interface (1..10000, default 64). Everything older stays on
+  disk only; the resident count never exceeds the cap regardless of how many
+  takeovers happen.
+
+Because startup truncates the files, the retirement list is always empty
+immediately after a restart. The Compose service mounts the directory as
+tmpfs (with the service's non-root uid) so nothing can persist on durable
+storage by accident, while keeping the read/write path identical.
+
 ## Run
 
 Local (no Docker required):
@@ -103,6 +158,7 @@ Local (no Docker required):
 ```console
 $ make demo        # starts the service, runs all live checks, stops it
 $ make test        # deterministic offline rule checks with a fake clock
+$ make check-retirement   # live retirement rules against an already running service
 ```
 
 Docker Compose (host networking, Linux):
@@ -114,9 +170,17 @@ $ python3 sim/device.py --source 127.0.0.1 --target 127.0.0.1 --port 15353 \
       --instance diag-01 --address 10.10.0.21 \
       --phase 0:ptr:ptr --phase 0.3:srv:srv --phase 0.6:a:a --ttl 8 --linger 3
 $ curl -s http://127.0.0.1:8678/v1/interfaces/net_a | jq '{state,endpoint}'
-$ python3 examples/check_live.py     # full acceptance run against the container
+$ python3 examples/check_live.py          # full acceptance run against the container
+$ python3 examples/check_retirement.py    # cap, isolation, disk-fault, restart checks
+$ docker compose logs
 $ docker compose down
 ```
+
+`examples/check_retirement.py` drives the new rules through the same HTTP and
+UDP interfaces. The `disk` and `restart` scenarios need shell access to the
+spill directory and a relaunch command, so pass
+`--retirement-dir /var/lib/discovery/retirement --service-cmd python3,-m,app`
+when running inside the container (or use the Make targets for local runs).
 
 The compose file uses `network_mode: host`. The two UDP sockets bind
 `127.0.0.1:15353` and `127.0.0.1:15354`, standing in for two NICs on an
@@ -131,13 +195,15 @@ addresses.
 ```
 app/wire.py        DNS codec (parse + build for the simulator)
 app/config.py      strict config loading
+app/retire.py      disk-backed, memory-bounded per-interface retirement store
 app/resolver.py    per-interface record store and state machine
 app/registry.py    shared state, source filtering, scheduler, event log
 app/listener.py    one UDP receiver per interface
 app/api.py         read-only HTTP API
 app/__main__.py    process wiring and signals
 sim/device.py      simulator: timed PTR/SRV/A announcements
-examples/verify_offline.py  fake-clock rule checks
+examples/verify_offline.py  fake-clock rule checks (incl. disk-fault and cap)
 examples/check_live.py      live UDP + HTTP acceptance checks
+examples/check_retirement.py live retirement/cap/disk/restart acceptance
 examples/run_demo.py        start service, run checks, stop
 ```

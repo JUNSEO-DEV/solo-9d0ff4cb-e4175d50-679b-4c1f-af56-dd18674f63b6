@@ -12,7 +12,7 @@ import ipaddress
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _DNS_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
 _INTERFACE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -125,6 +125,26 @@ class InterfaceConfig:
 
 
 @dataclass(frozen=True)
+class RetirementConfig:
+    """Where retirement lists spill to disk and how many stay resident."""
+
+    directory: str
+    memory_cap: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.directory, str) or not self.directory.strip():
+            raise ConfigError("retirement.directory must be a non-empty string")
+        object.__setattr__(self, "directory", self.directory.strip())
+        if isinstance(self.memory_cap, bool) or not isinstance(self.memory_cap, int):
+            raise ConfigError("retirement.memory_cap must be an integer")
+        if not 1 <= self.memory_cap <= 10000:
+            raise ConfigError("retirement.memory_cap must be in 1..10000")
+
+    def to_dict(self) -> dict:
+        return {"directory": self.directory, "memory_cap": self.memory_cap}
+
+
+@dataclass(frozen=True)
 class Settings:
     interfaces: tuple[InterfaceConfig, ...]
     api_host: str
@@ -132,6 +152,7 @@ class Settings:
     scheduler_interval: float
     max_datagram_bytes: int
     event_log_size: int
+    retirement: RetirementConfig
 
     def __post_init__(self) -> None:
         if not self.interfaces:
@@ -163,6 +184,7 @@ class Settings:
             "scheduler_interval_seconds": self.scheduler_interval,
             "max_datagram_bytes": self.max_datagram_bytes,
             "event_log_size": self.event_log_size,
+            "retirement": self.retirement.to_dict(),
             "interfaces": [i.to_dict() for i in self.interfaces],
         }
 
@@ -172,10 +194,12 @@ _TOP_LEVEL = {
     "scheduler_interval_seconds",
     "max_datagram_bytes",
     "event_log_size",
+    "retirement",
     "interfaces",
 }
 _INTERFACE = {"id", "name", "service", "listen"}
 _LISTEN = {"address", "port", "interface", "allowed_sources"}
+_RETIREMENT = {"directory", "memory_cap"}
 
 
 def _require_object(value: object, where: str) -> dict:
@@ -244,6 +268,17 @@ def parse(raw: object) -> Settings:
     if not isinstance(event_log_size, int) or isinstance(event_log_size, bool):
         raise ConfigError("event_log_size must be an integer")
 
+    retirement_raw = raw.get("retirement", {})
+    if not isinstance(retirement_raw, dict):
+        raise ConfigError("retirement must be a JSON object")
+    _reject_unknown(retirement_raw, _RETIREMENT, "retirement")
+    memory_cap = retirement_raw.get("memory_cap", 64)
+    if isinstance(memory_cap, bool) or not isinstance(memory_cap, int):
+        raise ConfigError("retirement.memory_cap must be an integer")
+    retirement_directory = retirement_raw.get("directory") or default_retirement_dir()
+    if not isinstance(retirement_directory, str):
+        raise ConfigError("retirement.directory must be a string")
+
     return Settings(
         interfaces=tuple(interfaces),
         api_host=_ipv4(api_host, "api.host"),
@@ -251,6 +286,9 @@ def parse(raw: object) -> Settings:
         scheduler_interval=float(interval),
         max_datagram_bytes=max_datagram,
         event_log_size=event_log_size,
+        retirement=RetirementConfig(
+            directory=retirement_directory, memory_cap=memory_cap
+        ),
     )
 
 
@@ -266,11 +304,33 @@ def load(path: str | None = None) -> Settings:
     except json.JSONDecodeError as exc:
         raise ConfigError(f"{path} is not valid JSON: {exc}") from exc
     try:
-        return parse(raw)
+        settings = parse(raw)
     except ConfigError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
+    override_dir = os.environ.get("DISCOVERY_RETENTION_DIR")
+    if override_dir:
+        # Local runs and tests point the spill directory somewhere writable;
+        # the container uses the tmpfs path baked into the config file.
+        try:
+            settings = replace(settings, retirement=RetirementConfig(
+                directory=override_dir, memory_cap=settings.retirement.memory_cap
+            ))
+        except ConfigError as exc:
+            raise ConfigError(f"DISCOVERY_RETENTION_DIR: {exc}") from exc
+    return settings
 
 
 def default_path() -> str:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(root, "config", "discovery.json")
+
+
+def default_retirement_dir() -> str:
+    """Local runtime directory for the retirement spill files.
+
+    Override per deployment with ``retirement.directory`` (in the container it
+    points at a tmpfs mount so nothing survives a restart, matching the
+    "restart starts from an empty list" rule).
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "data", "retirement")

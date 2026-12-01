@@ -11,7 +11,7 @@ import collections
 import threading
 import time
 
-from . import config, resolver, wire
+from . import config, retire, resolver, wire
 
 
 class Registry:
@@ -19,8 +19,20 @@ class Registry:
         self.settings = settings
         self.clock = clock
         self._lock = threading.RLock()
+        self.retirement_store = retire.RetirementStore(
+            directory=settings.retirement.directory,
+            memory_cap=settings.retirement.memory_cap,
+            clock=clock,
+        )
+        # Each interface starts from an empty list: opening truncates any
+        # spill file left behind by an earlier process run.
+        for iface in settings.interfaces:
+            self.retirement_store.open_interface(iface.id)
         self._views: dict[str, resolver.InterfaceView] = {
-            iface.id: resolver.InterfaceView(iface, clock) for iface in settings.interfaces
+            iface.id: resolver.InterfaceView(
+                iface, clock, retirement=self.retirement_store
+            )
+            for iface in settings.interfaces
         }
         self._ifaces = {iface.id: iface for iface in settings.interfaces}
         self._events: collections.deque[dict] = collections.deque(
@@ -112,6 +124,7 @@ class Registry:
         if thread is not None:
             thread.join(timeout=2.0)
         self._thread = None
+        self.retirement_store.close()
 
     def _run(self) -> None:
         """Re-evaluate expiries even when no datagram arrives.
@@ -179,6 +192,14 @@ class Registry:
                     "rejected": self._rejected.get(key, 0),
                     "last_packet_at": _iso(self._last_packet.get(key)),
                 }
+                payload["retirement"] = {
+                    "memory_cap": self.retirement_store.memory_cap,
+                    "resident": len(self.retirement_store.resident_identities(key)),
+                    "pending_writes": len(view.pending_retirement),
+                    "healthy": self.retirement_store.healthy
+                    and not view.pending_retirement,
+                    "last_error": self.retirement_store.health()["last_error"],
+                }
                 interfaces.append(payload)
             return {
                 "uptime_seconds": round(now - self._started_at, 3),
@@ -187,6 +208,7 @@ class Registry:
                     key: view.served.endpoint if view.served else None
                     for key, view in self._views.items()
                 },
+                "retirement_store": self.retirement_store.health(),
             }
 
     def interface_ids(self) -> list[str]:
@@ -199,7 +221,16 @@ class Registry:
                 return None
             now = self.clock()
             view.tick(now)
-            return view.records(now)
+            try:
+                return view.records(now)
+            except retire.RetirementError as exc:
+                # The full list needs a disk read that is failing right now.
+                # Still answer with the resident subset and mark the gap so
+                # the API consumer knows the on-disk portion is unavailable.
+                payload = view.records_partial(now)
+                payload["retirement"]["read_error"] = str(exc)
+                payload["retirement"]["complete"] = False
+                return payload
 
 
 def _iso(monotonic_value: float | None) -> str | None:

@@ -11,7 +11,8 @@ COPY sim/ /app/sim/
 COPY config/ /app/config/
 
 RUN useradd --system --uid 10001 --no-create-home discovery \
-    && chown -R discovery:discovery /app
+    && mkdir -p /var/lib/discovery/retirement \
+    && chown -R discovery:discovery /app /var/lib/discovery
 USER discovery
 
 EXPOSE 8678/tcp 15353/udp 15354/udp

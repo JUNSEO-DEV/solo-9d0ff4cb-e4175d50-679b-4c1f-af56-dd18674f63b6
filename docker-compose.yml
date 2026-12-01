@@ -15,7 +15,13 @@ services:
     network_mode: host
     read_only: true
     tmpfs:
+      # Scratch for transient runtime files.
       - /tmp
+      # Retirement spill directory. tmpfs (not a host volume) is deliberate:
+      # the retirement list is per-process state with a fixed resident cap,
+      # and a restart must begin from an empty list, so nothing is allowed to
+      # survive the container on durable storage.
+      - /var/lib/discovery/retirement:mode=0750,uid=10001,gid=10001
     security_opt:
       - no-new-privileges:true
     cap_drop:

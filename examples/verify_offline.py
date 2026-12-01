@@ -26,7 +26,7 @@ class Clock:
         self.now += seconds
 
 
-def make_view(service: str = SERVICE):
+def make_view(service: str = SERVICE, *, cap: int | None = None, retirement=None):
     raw = {
         "interfaces": [
             {
@@ -43,7 +43,18 @@ def make_view(service: str = SERVICE):
     }
     iface = config.parse(raw).interfaces[0]
     clock = Clock()
-    return resolver.InterfaceView(iface, clock), clock
+    if retirement is None:
+        retirement = resolver._MemoryRetirement(clock=clock, memory_cap=cap or 10000)
+    view = resolver.InterfaceView(iface, clock, retirement=retirement)
+    return view, clock
+
+
+def complete(view, clock, instance: str, host: str, address: str, ttl: int = 60,
+             port: int = 1883) -> None:
+    view.route(packet([ptr(instance, ttl)]), clock())
+    view.route(packet([srv(instance, host, port, ttl)]), clock())
+    view.route(packet([a(host, address, ttl)]), clock())
+    view.tick(clock())
 
 
 def packet(records, *, response: bool = True) -> wire.Message:
@@ -405,6 +416,336 @@ def test_config(checks: Checks) -> None:
             checks.expect(f"rejects {name}", False)
 
 
+def test_retired_identity_blocked_on_reannounce(checks: Checks) -> None:
+    print("\n# A retired identity cannot come back on the same interface, even complete")
+    view, clock = make_view()
+    instance, host, host2 = "dev1." + SERVICE, "dev1.local", "dev2.local"
+    complete(view, clock, instance, host, "10.1.0.2")
+    checks.expect("first endpoint served", view.served.address == "10.1.0.2", view.state())
+    complete(view, clock, instance, host2, "10.1.0.3")
+    checks.expect("second endpoint took over", view.served.address == "10.1.0.3", view.state())
+    # The replaced identity announces all three records again, fully and valid.
+    complete(view, clock, instance, host, "10.1.0.2")
+    checks.expect(
+        "re-announced retired identity is not served",
+        view.served.address == "10.1.0.3",
+        str(view.served),
+    )
+    kinds = [event.get("event") for event in view.events]
+    checks.expect(
+        "a retired-endpoint-blocked event was emitted",
+        "retired-endpoint-blocked" in kinds,
+        json.dumps(kinds),
+    )
+    # A *different* identity is still allowed to take over.
+    complete(view, clock, "dev3." + SERVICE, "dev3.local", "10.1.0.4")
+    checks.expect(
+        "a different identity can still take over",
+        view.served.address == "10.1.0.4",
+        str(view.served),
+    )
+
+
+def test_memory_cap_spills_to_disk_listing(checks: Checks) -> None:
+    print("\n# Resident retirement count is capped; the full list stays queryable")
+    from app import retire as retire_mod
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="retire-cap-")
+    try:
+        clock = Clock()
+        store = retire_mod.RetirementStore(tmp, memory_cap=3, clock=clock)
+        store.open_interface("lan_a")
+        iface = config.parse(
+            {
+                "interfaces": [
+                    {
+                        "id": "lan_a",
+                        "name": "a",
+                        "service": SERVICE,
+                        "listen": {
+                            "address": "127.0.0.1",
+                            "port": 15353,
+                            "allowed_sources": ["127.0.0.1/32"],
+                        },
+                    }
+                ]
+            }
+        ).interfaces[0]
+        view = resolver.InterfaceView(iface, clock, retirement=store)
+        identities = []
+        for index in range(6):
+            inst = f"dev{index}." + SERVICE
+            host = f"dev{index}.local"
+            addr = f"10.1.0.{10 + index}"
+            complete(view, clock, inst, host, addr, ttl=120)
+            identities.append((inst, host, 1883, addr))
+        # Six sequential serves => the first five identities are retired; the
+        # sixth is the currently served endpoint and is not on the list.
+        retired_identities = identities[:-1]
+        resident = store.resident_identities("lan_a")
+        checks.expect(
+            "resident retirement count never exceeds the cap",
+            len(resident) == 3,
+            str(len(resident)),
+        )
+        checks.expect(
+            "resident window holds the newest three retirements",
+            set(resident) == set(retired_identities[-3:]),
+            json.dumps(resident),
+        )
+        all_entries = store.list_all("lan_a")
+        checks.expect(
+            "the full list still enumerates all five retirements",
+            len(all_entries) == 5
+            and {e.identity for e in all_entries} == set(retired_identities),
+            f"{len(all_entries)} entries",
+        )
+        # Membership of a spilled identity must still return True (disk scan).
+        checks.expect(
+            "a spilled, retired identity is still recognised",
+            store.is_retired("lan_a", retired_identities[0]),
+        )
+        payload = view.records(clock())
+        checks.expect(
+            "records API reports total vs in-memory counts",
+            payload["retirement"]["total"] == 5 and payload["retirement"]["in_memory"] == 3,
+            json.dumps(payload["retirement"]),
+        )
+        checks.expect(
+            "records API marks every row with its residency",
+            all(isinstance(row["in_memory"], bool) for row in payload["retirement"]["retired"]),
+        )
+        # The JSON-lines file really is on local disk.
+        import os
+
+        path = os.path.join(tmp, "retired-lan_a.jsonl")
+        with open(path, encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        checks.expect("one durable JSON line per retirement", len(lines) == 5, str(len(lines)))
+    finally:
+        import shutil
+
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_disk_failure_defers_and_retry_completes(checks: Checks) -> None:
+    print("\n# Disk write failure defers takeover; recovery retries with no new datagram")
+    view, clock = make_view()
+    store = view.retirement
+    instance, host, host2 = "dev1." + SERVICE, "dev1.local", "dev2.local"
+    complete(view, clock, instance, host, "10.1.0.2", ttl=40)
+    old_identity = view.served.identity
+    # Read-only backing store: the candidate check still works, but the
+    # durable retirement write fails, so the identity lands in pending writes.
+    store.fail_write = True
+    complete(view, clock, instance, host2, "10.1.0.3", ttl=40)
+    checks.expect(
+        "takeover is deferred while the disk write fails: old endpoint kept",
+        view.served.identity == old_identity,
+        str(view.served),
+    )
+    kinds = [event.get("event") for event in view.events]
+    checks.expect("takeover-deferred event recorded", "takeover-deferred" in kinds, json.dumps(kinds))
+    checks.expect(
+        "the deferred retirement is held as a pending disk write",
+        old_identity in view.pending_retirement,
+        json.dumps(list(view.pending_retirement)),
+    )
+    checks.expect(
+        "the pending retirement is exposed by the records API",
+        view.records(clock())["retirement"]["pending_disk_writes"]
+        == [list(old_identity)],
+        json.dumps(view.records(clock())["retirement"]),
+    )
+    # No new announcements at all: scheduler-style ticks alone must retry.
+    store.fail_write = False  # disk recovers
+    view.tick(clock())
+    checks.expect(
+        "a later tick completes the takeover after recovery, without a new packet",
+        view.served.address == "10.1.0.3" and not view.pending_retirement,
+        f"{view.served} pending={view.pending_retirement}",
+    )
+    kinds = [event.get("event") for event in view.events]
+    checks.expect(
+        "endpoint-replaced and endpoint-took-over both fired on recovery",
+        "endpoint-replaced" in kinds and "endpoint-took-over" in kinds,
+        json.dumps(kinds),
+    )
+    checks.expect(
+        "the old identity is durably retired once the write succeeds",
+        store.is_retired("lan_a", old_identity),
+    )
+
+
+def test_full_outage_then_recovery(checks: Checks) -> None:
+    print("\n# A full disk outage defers even the candidate check; recovery still completes")
+    view, clock = make_view()
+    store = view.retirement
+    instance, host, host2 = "dev1." + SERVICE, "dev1.local", "dev2.local"
+    complete(view, clock, instance, host, "10.1.0.2", ttl=40)
+    old_identity = view.served.identity
+    store.fail_read = True
+    store.fail_write = True
+    complete(view, clock, instance, host2, "10.1.0.3", ttl=40)
+    checks.expect(
+        "with both read and write broken the old endpoint is still served",
+        view.served.identity == old_identity,
+        str(view.served),
+    )
+    store.fail_read = False
+    store.fail_write = False
+    # Scheduler tick only — no new datagram — must close the takeover.
+    view.tick(clock())
+    checks.expect(
+        "recovery tick serves the candidate and durably retires the old one",
+        view.served.address == "10.1.0.3"
+        and store.is_retired("lan_a", old_identity),
+        str(view.served),
+    )
+
+
+def test_deferred_old_endpoint_expires_at_its_own_deadline(checks: Checks) -> None:
+    print("\n# While deferred, the old endpoint is kept no later than its original expiry")
+    view, clock = make_view()
+    store = view.retirement
+    instance, host, host2 = "dev1." + SERVICE, "dev1.local", "dev2.local"
+    complete(view, clock, instance, host, "10.1.0.2", ttl=10)
+    old_identity = view.served.identity
+    store.fail = True
+    complete(view, clock, instance, host2, "10.1.0.3", ttl=60)
+    checks.expect("old endpoint still served just after the failed takeover",
+                  view.served.identity == old_identity, str(view.served))
+    clock.advance(11)  # past the old endpoint's own 10 s TTL
+    view.tick(clock())
+    checks.expect(
+        "the old endpoint is withdrawn at its scheduled expiry despite the outage",
+        view.served is None and view.state() == "expired",
+        f"{view.state()} {view.served}",
+    )
+    checks.expect(
+        "the replaced identity is remembered for durable retirement",
+        view.pending_takeover == old_identity,
+        str(view.pending_takeover),
+    )
+    store.fail = False
+    # The new endpoint remains live and complete; a recovery tick now takes over.
+    view.tick(clock())
+    checks.expect(
+        "after recovery the still-valid new endpoint is served",
+        view.served is not None and view.served.address == "10.1.0.3",
+        str(view.served),
+    )
+    checks.expect(
+        "the expired old identity was still recorded as retired on recovery",
+        store.is_retired("lan_a", old_identity),
+    )
+
+
+def test_restart_starts_with_empty_list(checks: Checks) -> None:
+    print("\n# A fresh process starts from an empty retirement list")
+    from app import retire as retire_mod
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="retire-restart-")
+    try:
+        clock = Clock()
+        first = retire_mod.RetirementStore(tmp, memory_cap=4, clock=clock)
+        first.open_interface("lan_a")
+        first.retire("lan_a", ("dev1." + SERVICE, "dev1.local", 1883, "10.1.0.2"), clock())
+        checks.expect("the first run recorded a retirement",
+                      len(first.list_all("lan_a")) == 1)
+        # Simulate a process restart: a brand-new store over the same directory.
+        second = retire_mod.RetirementStore(tmp, memory_cap=4, clock=clock)
+        second.open_interface("lan_a")
+        checks.expect(
+            "reopening truncates the backing file: empty list after restart",
+            second.list_all("lan_a") == [] and second.resident_identities("lan_a") == [],
+            json.dumps([e.identity for e in second.list_all("lan_a")]),
+        )
+        checks.expect(
+            "the previously retired identity is not retired after restart",
+            not second.is_retired("lan_a", ("dev1." + SERVICE, "dev1.local", 1883, "10.1.0.2")),
+        )
+    finally:
+        import shutil
+
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_retirement_isolated_per_interface(checks: Checks) -> None:
+    print("\n# Retirement on one network port never affects another")
+    raw = {
+        "interfaces": [
+            {
+                "id": "lan_a",
+                "name": "a",
+                "service": SERVICE,
+                "listen": {"address": "127.0.0.1", "port": 15353, "allowed_sources": ["127.0.0.1/32"]},
+            },
+            {
+                "id": "lan_b",
+                "name": "b",
+                "service": SERVICE,
+                "listen": {"address": "127.0.0.2", "port": 15354, "allowed_sources": ["127.0.0.2/32"]},
+            },
+        ]
+    }
+    settings = config.parse(raw)
+    clock = Clock()
+    views = {iface.id: resolver.InterfaceView(iface, clock) for iface in settings.interfaces}
+    identity = ("diag-01." + SERVICE, "diag-01.local", 1883, "10.10.0.21")
+    # Retire the identity on lan_a only by driving a takeover there.
+    complete(views["lan_a"], clock, identity[0], identity[1], identity[3])
+    complete(views["lan_a"], clock, identity[0], "diag-02.local", "10.10.0.22")
+    checks.expect("lan_a retired its first identity",
+                  views["lan_a"].is_retired(identity))
+    checks.expect(
+        "lan_b does not consider lan_a's identity retired",
+        not views["lan_b"].is_retired(identity),
+    )
+    # Same identity complete on lan_b: must be served.
+    complete(views["lan_b"], clock, identity[0], identity[1], identity[3])
+    checks.expect(
+        "the same identity is served on the other interface",
+        views["lan_b"].served is not None and views["lan_b"].served.identity == identity,
+        str(views["lan_b"].served),
+    )
+
+
+def test_takeover_is_transactional(checks: Checks) -> None:
+    print("\n# State change and the retirement record take effect together")
+    view, clock = make_view()
+    instance, host, host2 = "dev1." + SERVICE, "dev1.local", "dev2.local"
+    complete(view, clock, instance, host, "10.1.0.2")
+    old_identity = view.served.identity
+    store = view.retirement
+    store.fail = True
+    complete(view, clock, instance, host2, "10.1.0.3")
+    checks.expect(
+        "on write failure nothing is partially committed: old state unchanged",
+        view.served.identity == old_identity,
+        str(view.served),
+    )
+    checks.expect(
+        "no endpoint-replaced event exists before the durable write succeeds",
+        all(e.get("event") != "endpoint-replaced" for e in view.events),
+        json.dumps([e.get("event") for e in view.events]),
+    )
+    store.fail = False
+    view.tick(clock())
+    checks.expect(
+        "on success the record and the new served state appear together",
+        store.is_retired("lan_a", old_identity) and view.served.address == "10.1.0.3",
+    )
+    kinds = [e.get("event") for e in view.events]
+    checks.expect(
+        "replacement event is only emitted once, with the takeover",
+        kinds.count("endpoint-replaced") == 1,
+        json.dumps(kinds),
+    )
+
+
 def main() -> int:
     checks = Checks()
     test_independent_arrival(checks)
@@ -418,6 +759,14 @@ def main() -> int:
     test_bad_input(checks)
     test_wire(checks)
     test_config(checks)
+    test_retired_identity_blocked_on_reannounce(checks)
+    test_memory_cap_spills_to_disk_listing(checks)
+    test_disk_failure_defers_and_retry_completes(checks)
+    test_full_outage_then_recovery(checks)
+    test_deferred_old_endpoint_expires_at_its_own_deadline(checks)
+    test_restart_starts_with_empty_list(checks)
+    test_retirement_isolated_per_interface(checks)
+    test_takeover_is_transactional(checks)
     print(f"\n{checks.total - checks.failed}/{checks.total} checks passed")
     return 1 if checks.failed else 0
 

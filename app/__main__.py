@@ -45,7 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         state, receivers = build(settings)
     except OSError as exc:
-        log.error("cannot open UDP receivers: %s", exc)
+        log.error(
+            "cannot start service (UDP receivers or retirement directory %s): %s",
+            settings.retirement.directory,
+            exc,
+        )
         return 1
     for receiver in receivers:
         receiver.start()

@@ -14,16 +14,26 @@ Behaviour implemented here (and exposed by the HTTP API):
    the deadline is frozen at the last moment the old set was resolvable, so a
    late re-announcement of the old PTR or A cannot extend it.
 4. The instant the new endpoint is complete it takes over, even if the old one
-   would still have been valid. The replaced identity and the records that made
-   it up are retired at that point: an expiry of the new records yields "no
-   endpoint" ("expired") and the old address is never served again. A fresh,
-   complete announcement of a *different* identity can still be served.
+   would still have been valid. A takeover is transactional: the candidate must
+   not already be retired, the replaced identity must first be durably
+   recorded in the per-interface retirement store, and only then does the
+   served state change and the replacement event get emitted. If the store
+   cannot be written the takeover is deferred: the old endpoint is kept until
+   its own scheduled expiry at the latest and the decision is retried on every
+   later tick (so disk recovery alone, with no new announcement, completes it).
+   A retired identity is never served again on that interface for the rest of
+   the process, even with a complete fresh announcement; only a restart clears
+   the list. A fresh, complete announcement of a *different* identity can
+   still be served.
 5. A lapse (the served records expire with no replacement) withdraws the
    endpoint but does not retire the identity, so the same device coming back
    and re-announcing all three records is served again.
 
 The view is a function of stored records and the current time. Mutation
 happens in :meth:`InterfaceView.tick`; the registry calls it under a lock.
+The retirement store itself is per interface and disk-backed, so the resident
+retirement set has a fixed memory cap while the records API can still list
+every retirement of the run.
 """
 
 from __future__ import annotations
@@ -31,6 +41,7 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass, field
 
+from . import retire as retire_mod
 from . import wire
 
 
@@ -75,6 +86,9 @@ class InterfaceView:
 
     iface: object
     clock: object = None  # type: ignore[assignment]
+    # Disk-backed, memory-bounded retirement list for this interface. Tests
+    # may inject an in-memory double; production wires a RetirementStore.
+    retirement: retire_mod.RetirementStore | None = None
 
     ptr: dict[str, _Record] = field(default_factory=dict)
     srv: dict[str, _Record] = field(default_factory=dict)
@@ -85,10 +99,19 @@ class InterfaceView:
     # Last moment the previously served endpoint may still be answered while a
     # replacement is incomplete. Frozen when the old set stops resolving.
     hold_until: float | None = None
-    # Identities withdrawn in this process; informational, for the event API.
-    retired: set[tuple[str, str, int, str]] = field(default_factory=set)
+    # Identities whose durable retirement is still pending because the disk
+    # write failed. They must not be served even though the store could not
+    # record them yet, and are flushed before any later takeover.
+    pending_retirement: set[tuple[str, str, int, str]] = field(default_factory=set)
+    # The identity being replaced while its durable record is deferred, kept
+    # even if its endpoint expires during the outage so recovery can still
+    # record it.
+    pending_takeover: tuple[str, str, int, str] | None = None
     exhausted: bool = False
     events: list[dict] = field(default_factory=list)
+    # Dedupe keys so a persistent block/defer emits one event, not one per tick.
+    _last_blocked: tuple | None = field(default=None, repr=False)
+    _last_deferred: tuple | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.clock is None:
@@ -96,6 +119,84 @@ class InterfaceView:
 
             self.clock = time.monotonic
         self.service = self.iface.service.rstrip(".").lower()
+        if self.retirement is None:
+            # Standalone construction (unit tests): an ephemeral in-memory
+            # double with the same contract as the disk-backed store.
+            self.retirement = _MemoryRetirement(clock=self.clock)
+
+    # --------------------------- retirement -----------------------------
+
+    def is_retired(self, identity: tuple[str, str, int, str]) -> bool:
+        """Membership including not-yet-durable pending retirements.
+
+        A store read/write failure propagates as RetirementError so the caller
+        can defer the takeover instead of guessing.
+        """
+        assert self.retirement is not None
+        if identity in self.pending_retirement:
+            return True
+        return self.retirement.is_retired(self.iface.id, identity)
+
+    def _flush_pending(self, now: float) -> set:
+        """Retry durable recording of identities deferred by a disk failure.
+
+        Returns the identities that became durable on this call.
+        """
+        assert self.retirement is not None
+        flushed: set = set()
+        for identity in list(self.pending_retirement):
+            self.retirement.retire(self.iface.id, identity, now)
+            self.pending_retirement.discard(identity)
+            flushed.add(identity)
+        return flushed
+
+    def retirement_listing(self) -> dict:
+        """Full (disk) and resident (memory) retirement lists for the API."""
+        assert self.retirement is not None
+        entries = self.retirement.list_all(self.iface.id)
+        return self._listing_from_entries(entries)
+
+    def retirement_listing_partial(self) -> dict:
+        """Resident-only listing used while the backing file is unreadable."""
+        assert self.retirement is not None
+        listing = self._listing_from_entries(
+            self.retirement.resident_entries(self.iface.id)
+        )
+        listing["complete"] = False
+        return listing
+
+    def _listing_from_entries(self, entries: list) -> dict:
+        assert self.retirement is not None
+        resident = set(self.retirement.resident_identities(self.iface.id))
+        rows = [
+            {
+                "identity": list(entry.identity),
+                "retired_at": _iso(entry.retired_at),
+                "recorded_at": entry.recorded_at,
+                "in_memory": entry.identity in resident
+                or entry.identity in self.pending_retirement,
+                "durable": entry.identity not in self.pending_retirement,
+            }
+            for entry in entries
+        ]
+        pending = [list(identity) for identity in sorted(self.pending_retirement)]
+        health = dict(self.retirement.health())
+        # An unflushed write means the durable copy is behind, even if a
+        # later read succeeded and cleared the store's own error latch.
+        if pending:
+            health["healthy"] = False
+            health.setdefault(
+                "last_error", "retirement write pending; durable copy not yet updated"
+            )
+        return {
+            "retired": rows,
+            "total": len(rows),
+            "in_memory": sum(1 for row in rows if row["in_memory"]),
+            "memory_cap": self.retirement.memory_cap,
+            "pending_disk_writes": pending,
+            "complete": True,
+            "store": health,
+        }
 
     # ------------------------------ input --------------------------------
 
@@ -119,8 +220,8 @@ class InterfaceView:
                     changed |= self._observe_a(record, now)
         if changed and self.exhausted:
             # The device is announcing again; leave "expired" and probe for a
-            # complete set. The dropped records from rule 4 prevent a stale
-            # re-announcement from resurrecting the retired endpoint.
+            # complete set. The retirement store prevents a stale
+            # re-announcement from resurrecting a replaced endpoint.
             self.exhausted = False
         return changed
 
@@ -231,11 +332,8 @@ class InterfaceView:
             srv_expiry=srv.expires,
             a_expiry=address.expires,
         )
-        if resolved.identity in self.retired:
-            # A retired endpoint stays retired for the life of the process, so
-            # a still-announcing old device cannot flip the answer back after
-            # the replacement has been served. Restarting clears the record.
-            return None
+        # Retirement is enforced in tick(), not here: the raw resolution is
+        # also used by state()/view() to describe the served endpoint.
         return resolved
 
     def missing(self, now: float) -> list[dict]:
@@ -269,13 +367,67 @@ class InterfaceView:
     # ---------------------------- decisions -----------------------------
 
     def tick(self, now: float | None = None) -> dict:
-        """Advance the state machine to ``now`` and return the current answer."""
+        """Advance the state machine to ``now`` and return the current answer.
+
+        Retirement decisions are made here, under the registry lock, so the
+        durable retirement write, the served-endpoint switch and the takeover
+        event take effect together. Any :class:`RetirementError` means the disk
+        backing store is unavailable: the decision is deferred and retried on
+        the next tick (the scheduler ticks even without new datagrams), while
+        the previously served endpoint is answered no later than its own
+        scheduled expiry.
+        """
         now = self._now(now)
-        current = self.resolve_instance(self.ptr_instance(now), now)
         previous = self.served
 
+        # 1. Retry retirements that an earlier disk failure left pending. A
+        #    failure here keeps everything deferred; nothing else may proceed.
+        try:
+            flushed = self._flush_pending(now)
+        except retire_mod.RetirementError as exc:
+            self._defer(now, "retry pending retirement", exc, previous)
+            return self._after_deferred(previous, now)
+
+        current = self.resolve_instance(self.ptr_instance(now), now)
+
         if current is not None:
+            # 2. A retired identity can never be (re)served on this interface
+            #    during this process, even with all three records live again.
+            #    An identity already queued for retirement does not need a
+            #    disk read to be judged retired.
+            if current.identity not in self.pending_retirement:
+                try:
+                    already_retired = self.is_retired(current.identity)
+                except retire_mod.RetirementError as exc:
+                    self._remember_pending_takeover(previous)
+                    self._defer(now, "check candidate retirement", exc, previous)
+                    return self._after_deferred(previous, now)
+            else:
+                already_retired = True
+            if already_retired:
+                self._block(now, current, previous)
+                # The block is final for this candidate; drop any queued
+                # takeover for it so a later flush cannot retire pointlessly.
+                if self.pending_takeover == current.identity:
+                    self.pending_takeover = None
+                return self._after_deferred(previous, now)
+
             if previous is None or previous.identity != current.identity:
+                # 3. Transactional takeover. The identity to retire is either
+                #    the currently served one or one remembered from a
+                #    takeover deferred before the old endpoint expired.
+                retiring = self.pending_takeover or (
+                    previous.identity if previous is not None else None
+                )
+                if retiring is not None and retiring not in flushed:
+                    try:
+                        self.retirement.retire(self.iface.id, retiring, now)
+                    except retire_mod.RetirementError as exc:
+                        self.pending_retirement.add(retiring)
+                        self._remember_pending_takeover(previous)
+                        self._defer(now, "record replaced endpoint", exc, previous)
+                        return self._after_deferred(previous, now)
+                self.pending_takeover = None
                 self._take_over(current, now)
             else:
                 self.served = current
@@ -293,17 +445,73 @@ class InterfaceView:
 
         return self.view(now)
 
+    def _remember_pending_takeover(self, previous: Resolved | None) -> None:
+        if previous is not None and self.pending_takeover is None:
+            self.pending_takeover = previous.identity
+
+    def _after_deferred(
+        self, previous: Resolved | None, now: float
+    ) -> dict:
+        """Common path while a takeover waits on the retirement store.
+
+        The old endpoint is kept inside its hold window or, once its own
+        scheduled expiry is reached, withdrawn normally — it is never held past
+        that moment because of a disk outage. Its identity stays queued for
+        durable retirement so recovery still records the replacement.
+        """
+        if previous is not None:
+            if self.hold_until is not None and now < self.hold_until:
+                return self.view(now)
+            self._remember_pending_takeover(previous)
+            self._withdraw(
+                now, "replacement blocked and old endpoint reached its scheduled expiry"
+            )
+        return self.view(now)
+
+    def _defer(
+        self, now: float, stage: str, exc: Exception, previous: Resolved | None
+    ) -> None:
+        key = (stage, previous.identity if previous is not None else None)
+        if self._last_deferred == key:
+            return
+        self._last_deferred = key
+        self.events.append(
+            {
+                "at": now,
+                "event": "takeover-deferred",
+                "stage": stage,
+                "detail": str(exc),
+                "endpoint": previous.endpoint if previous is not None else None,
+            }
+        )
+
+    def _block(
+        self, now: float, candidate: Resolved, previous: Resolved | None
+    ) -> None:
+        if self._last_blocked == candidate.identity:
+            return
+        self._last_blocked = candidate.identity
+        self.events.append(
+            {
+                "at": now,
+                "event": "retired-endpoint-blocked",
+                "endpoint": candidate.endpoint,
+                "detail": "candidate is on the retirement list for this interface",
+            }
+        )
+
     def _take_over(self, resolved: Resolved, now: float) -> None:
         previous = self.served
         if previous is not None and previous.identity != resolved.identity:
-            # The replaced endpoint must never be served again in this process,
-            # even if its (still live) records keep arriving. Deleting them also
-            # means only a full, fresh three-record announcement can revive it.
-            self.retired.add(previous.identity)
+            # The durable retirement write already succeeded in tick(); drop
+            # the records that identified the replaced endpoint so only a full,
+            # fresh three-record announcement of another identity can serve.
             self._remove_records(previous, keep=resolved)
             self.events.append(
                 {"at": now, "event": "endpoint-replaced", "endpoint": previous.endpoint}
             )
+        self._last_blocked = None
+        self._last_deferred = None
         self.served = resolved
         self.served_at = now
         self.hold_until = resolved.first_expiry
@@ -420,13 +628,116 @@ class InterfaceView:
                 for name, rec in sorted(table.items())
             ]
 
+        retirement = self.retirement_listing()
         return {
             "id": self.iface.id,
             "records": {"ptr": rows(self.ptr), "srv": rows(self.srv), "a": rows(self.a)},
             "served": self.served.endpoint if self.served is not None else None,
             "state": self.state(now),
             "hold_until": _iso(self.hold_until) if self.hold_until else None,
-            "retired": sorted(list(item) for item in self.retired),
+            "retirement": retirement,
+            # Backwards-compatible flat list of every retired identity.
+            "retired": [row["identity"] for row in retirement["retired"]],
+        }
+
+    def records_partial(self, now: float | None = None) -> dict:
+        """Like :meth:`records` but only the resident retirement subset.
+
+        Used when the full on-disk list cannot be read at the moment.
+        """
+        now = self._now(now)
+
+        def rows(table: dict[str, _Record]) -> list[dict]:
+            return [
+                {
+                    "name": name,
+                    "value": list(rec.value) if isinstance(rec.value, tuple) else rec.value,
+                    "ttl_seconds": round(max(0.0, rec.expires - now), 3),
+                    "expires_at": _iso(rec.expires),
+                    "expired": rec.expires <= now,
+                }
+                for name, rec in sorted(table.items())
+            ]
+
+        retirement = self.retirement_listing_partial()
+        return {
+            "id": self.iface.id,
+            "records": {"ptr": rows(self.ptr), "srv": rows(self.srv), "a": rows(self.a)},
+            "served": self.served.endpoint if self.served is not None else None,
+            "state": self.state(now),
+            "hold_until": _iso(self.hold_until) if self.hold_until else None,
+            "retirement": retirement,
+            "retired": [row["identity"] for row in retirement["retired"]],
+        }
+
+
+class _MemoryRetirement:
+    """In-memory stand-in for :class:`retire.RetirementStore` in unit tests.
+
+    Mirrors the store's contract (per-interface membership, a resident cap,
+    ``RetirementError`` on simulated failures) without touching the disk, so
+    the deterministic offline checks stay socket- and filesystem-free except
+    where they explicitly exercise the real store.
+    """
+
+    def __init__(self, clock=None, memory_cap: int = 10000):
+        import time as _time
+
+        self.clock = clock or _time.monotonic
+        self.memory_cap = memory_cap
+        self._entries: dict[str, "OrderedDict"] = {}
+        # Separate fault switches so tests can model a read-only disk (reads
+        # work, writes fail) as well as a full outage (both fail).
+        self.fail_read = False
+        self.fail_write = False
+
+    @property
+    def fail(self) -> bool:
+        return self.fail_read and self.fail_write
+
+    @fail.setter
+    def fail(self, value: bool) -> None:
+        self.fail_read = self.fail_write = bool(value)
+
+    def _bucket(self, iface_id: str):
+        from collections import OrderedDict
+
+        return self._entries.setdefault(iface_id, OrderedDict())
+
+    def is_retired(self, iface_id: str, identity) -> bool:
+        if self.fail_read:
+            raise retire_mod.RetirementError("simulated read failure")
+        return identity in self._bucket(iface_id)
+
+    def retire(self, iface_id: str, identity, now: float | None = None) -> None:
+        if self.fail_write:
+            raise retire_mod.RetirementError("simulated write failure")
+        bucket = self._bucket(iface_id)
+        bucket.pop(identity, None)
+        bucket[identity] = retire_mod.RetirementEntry(
+            identity=identity,
+            retired_at=self.clock() if now is None else now,
+            recorded_at=_iso(self.clock() if now is None else now),
+        )
+        while len(bucket) > self.memory_cap:
+            bucket.popitem(last=False)
+
+    def list_all(self, iface_id: str):
+        if self.fail_read:
+            raise retire_mod.RetirementError("simulated read failure")
+        return list(self._bucket(iface_id).values())
+
+    def resident_identities(self, iface_id: str):
+        return list(self._bucket(iface_id).keys())
+
+    def resident_entries(self, iface_id: str):
+        return list(self._bucket(iface_id).values())
+
+    def health(self) -> dict:
+        return {
+            "healthy": not (self.fail_read or self.fail_write),
+            "memory_cap": self.memory_cap,
+            "in_memory": True,
         }
 
 
